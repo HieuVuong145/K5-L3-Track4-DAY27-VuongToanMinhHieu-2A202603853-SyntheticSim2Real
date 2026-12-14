@@ -18,13 +18,14 @@ def expected_calibration_error(y_true: np.ndarray, y_prob: np.ndarray, n_bins: i
     if n == 0:
         return 0.0
     edges = np.linspace(0.0, 1.0, n_bins + 1)
-    errs = []
+    ece = 0.0
     for i in range(n_bins):
         lo, hi = edges[i], edges[i + 1]
         m = (p >= lo) & (p <= hi if i == n_bins - 1 else p < hi)
-        if int(np.sum(m)) > 0:
-            errs.append(abs(float(np.mean(y[m])) - float(np.mean(p[m]))))
-    return float(np.mean(errs)) if errs else 0.0
+        cnt = int(np.sum(m))
+        if cnt > 0:
+            ece += (cnt / n) * abs(float(np.mean(y[m])) - float(np.mean(p[m])))
+    return float(ece)
 
 
 def make_same_budget_mix(
@@ -44,8 +45,25 @@ def make_same_budget_mix(
           ghép nối `[real_X, synth_X]` và `[real_y, synth_y]` với trọng số sao cho tổng trọng số thật bằng
           `(1 - alpha) * B` và tổng trọng số tổng hợp bằng `alpha * B` (phân đều trong mỗi nguồn).
     """
-    raise NotImplementedError("TODO CP5: make_same_budget_mix")
+    if not (0.0 <= alpha <= 0.95):
+        raise ValueError(f"alpha phải nằm trong [0.0, 0.95], nhận được {alpha}")
 
+    real_X = np.asarray(real_X, dtype=float)
+    real_y = np.asarray(real_y)
+    synth_X = np.asarray(synth_X, dtype=float)
+    synth_y = np.asarray(synth_y)
+
+    if alpha <= 0.0 or len(synth_y) == 0:
+        return real_X.copy(), real_y.copy(), np.ones(len(real_y), dtype=float)
+
+    B = float(len(real_y))
+    w_real = np.full(len(real_y), 1.0 - alpha, dtype=float)
+    w_synth = np.full(len(synth_y), alpha * B / len(synth_y), dtype=float)
+
+    X_mix = np.vstack([real_X, synth_X])
+    y_mix = np.concatenate([real_y, synth_y])
+    w_mix = np.concatenate([w_real, w_synth])
+    return X_mix, y_mix, w_mix
 
 def select_mix_ratio(sweep_rows: list[dict], max_day_drop: float = 0.02) -> dict:
     """Chọn tỷ lệ trộn `alpha` tối ưu trên tập kiểm định thật với ràng buộc bảo vệ cả F1 lẫn Recall ban ngày.
@@ -66,8 +84,38 @@ def select_mix_ratio(sweep_rows: list[dict], max_day_drop: float = 0.02) -> dict
         `selected_night_rain_recall`, `selected_day_clear_f1`, `selected_day_clear_recall`,
         `eligible_alphas`, `rejected_alphas`.
     """
-    raise NotImplementedError("TODO CP5: select_mix_ratio")
+    def _guard(r: dict) -> float:
+        return float(r.get("day_clear_f1", r["day_clear_recall"]))
 
+    base = min(sweep_rows, key=lambda r: float(r["alpha"]))
+    base_f1 = _guard(base)
+    base_rec = float(base["day_clear_recall"])
+    min_allowed_f1 = base_f1 - max_day_drop
+    min_allowed_rec = base_rec - max_day_drop
+
+    eligible, rejected = [], []
+    for r in sweep_rows:
+        ok_f1 = _guard(r) + 1e-12 >= min_allowed_f1
+        ok_rec = float(r["day_clear_recall"]) + 1e-12 >= min_allowed_rec
+        if ok_f1 and ok_rec:
+            eligible.append(r)
+        else:
+            rejected.append(r)
+
+    best_nr = max(float(r["night_rain_recall"]) for r in eligible)
+    near_best = [r for r in eligible if best_nr - float(r["night_rain_recall"]) <= 1e-9]
+    chosen = min(near_best, key=lambda r: float(r["alpha"]))
+
+    return {
+        "selected_alpha": float(chosen["alpha"]),
+        "baseline_day_clear_f1": float(base_f1),
+        "min_allowed_day_clear_f1": float(min_allowed_f1),
+        "selected_night_rain_recall": float(chosen["night_rain_recall"]),
+        "selected_day_clear_f1": float(_guard(chosen)),
+        "selected_day_clear_recall": float(chosen["day_clear_recall"]),
+        "eligible_alphas": [float(r["alpha"]) for r in eligible],
+        "rejected_alphas": [float(r["alpha"]) for r in rejected],
+    }
 
 def calibrate_decision_threshold(
     y_true: np.ndarray,
@@ -84,8 +132,45 @@ def calibrate_decision_threshold(
 
     Trả về dict: `{"threshold": float, "night_rain_f1": float, "night_rain_recall": float, "day_clear_fpr": float}`.
     """
-    raise NotImplementedError("TODO CP5: calibrate_decision_threshold")
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob, dtype=float)
+    slice_ids = np.asarray(slice_ids)
 
+    grid = [round(0.15 + 0.05 * i, 2) for i in range(15)]
+    dc_neg = (slice_ids == 0) & (y_true == 0)
+    n_dc_neg = int(np.sum(dc_neg))
+    nr_mask = slice_ids == 3
+
+    candidates = []
+    for th in grid:
+        y_pred = (y_prob >= th).astype(int)
+        dc_fpr = float(np.sum(y_pred[dc_neg] == 1) / n_dc_neg) if n_dc_neg > 0 else 0.0
+
+        yt_nr, yp_nr = y_true[nr_mask], y_pred[nr_mask]
+        tp = int(np.sum((yt_nr == 1) & (yp_nr == 1)))
+        fp = int(np.sum((yt_nr == 0) & (yp_nr == 1)))
+        fn = int(np.sum((yt_nr == 1) & (yp_nr == 0)))
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+
+        candidates.append({
+            "threshold": float(th),
+            "night_rain_f1": float(f1),
+            "night_rain_recall": float(rec),
+            "day_clear_fpr": float(dc_fpr),
+        })
+
+    feasible = [c for c in candidates if c["day_clear_fpr"] <= max_day_fpr + 1e-12]
+    if feasible:
+        pool = feasible
+    else:
+        min_fpr = min(c["day_clear_fpr"] for c in candidates)
+        pool = [c for c in candidates if c["day_clear_fpr"] - min_fpr <= 1e-12]
+
+    best_f1 = max(c["night_rain_f1"] for c in pool)
+    near_best = [c for c in pool if best_f1 - c["night_rain_f1"] <= 1e-9]
+    return min(near_best, key=lambda c: (abs(c["threshold"] - 0.50), c["threshold"]))
 
 def build_v2_recipe(
     real_train_X: np.ndarray,
@@ -118,4 +203,139 @@ def build_v2_recipe(
         - Bảo vệ `day_clear` F1 không tụt quá ngưỡng,
         - Giữ sai số hiệu chuẩn `ECE` thấp (không đoán quá tự tin sai lệch).
     """
-    raise NotImplementedError("TODO CP5: build_v2_recipe")
+    from lib.model import DetectorHead, train_detector_head
+    from starter import curation, label_trust, sim_adapt
+
+    X_tr = np.asarray(real_train_X, dtype=float)
+    y_tr = np.asarray(real_train_y, dtype=int)
+    X_va = np.asarray(real_val_X, dtype=float)
+    y_va = np.asarray(real_val_y, dtype=int)
+    sl_va = np.asarray(real_val_slices, dtype=int)
+
+    def _f1(yt: np.ndarray, yp: np.ndarray) -> float:
+        tp = int(np.sum((yt == 1) & (yp == 1)))
+        fp = int(np.sum((yt == 0) & (yp == 1)))
+        fn = int(np.sum((yt == 1) & (yp == 0)))
+        p = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        r = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        return float(2.0 * p * r / (p + r)) if (p + r) > 0 else 0.0
+
+    def _temp_scale(head: DetectorHead) -> DetectorHead:
+        logits = X_va @ head.w + head.b
+        best_t, best_nll = 1.0, float("inf")
+        for t in np.linspace(0.7, 2.2, 16):
+            z = np.clip(logits / t, -35.0, 35.0)
+            p = np.clip(1.0 / (1.0 + np.exp(-z)), 1e-7, 1.0 - 1e-7)
+            nll = -float(np.mean(y_va * np.log(p) + (1.0 - y_va) * np.log(1.0 - p)))
+            if nll < best_nll:
+                best_nll, best_t = nll, float(t)
+        return DetectorHead(w=head.w / best_t, b=float(head.b / best_t))
+
+    def _class_balanced_weights(y_src: np.ndarray, target_pos_rate: float) -> np.ndarray:
+        n = len(y_src)
+        if n == 0:
+            return np.zeros(0, dtype=float)
+        pos = y_src == 1
+        n_pos, n_neg = int(np.sum(pos)), int(np.sum(~pos))
+        if n_pos == 0 or n_neg == 0:
+            return np.full(n, 1.0 / n, dtype=float)
+        w = np.empty(n, dtype=float)
+        w[pos] = target_pos_rate / n_pos
+        w[~pos] = (1.0 - target_pos_rate) / n_neg
+        return w  # tổng trọng số = 1.0
+
+    # 1. Tự chọn ngưỡng lọc Label Trust từ tập kiểm tay (nếu có) + khử rò rỉ/trùng lặp
+    best_keep, best_prec, best_kept = None, -1.0, -1
+    has_audit = "audit_mask" in gen_pack and "audit_is_clean" in gen_pack
+    for miou in (0.55, 0.60, 0.65, 0.70):
+        for mscore in (0.50, 0.55, 0.60, 0.65, 0.70):
+            km, rep = label_trust.filter_label_trust(gen_pack, min_iou=miou, min_score=mscore, max_ghosts=0)
+            if has_audit:
+                aq = label_trust.audit_filter_quality(km, gen_pack["audit_mask"], gen_pack["audit_is_clean"])
+                prec = aq["clean_precision_kept"]
+                kept = rep["kept"]
+                # Ưu tiên đạt precision >= 0.97 và giữ nhiều mẫu nhất; nếu chưa bộ nào đạt 0.97 thì lấy precision cao nhất
+                if best_keep is None:
+                    best_keep, best_prec, best_kept = km, prec, kept
+                else:
+                    cur_ok, best_ok = prec >= 0.97, best_prec >= 0.97
+                    if (cur_ok and not best_ok) or (cur_ok and best_ok and kept > best_kept) or (
+                        not cur_ok and not best_ok and (prec > best_prec + 1e-9 or (abs(prec - best_prec) <= 1e-9 and kept > best_kept))
+                    ):
+                        best_keep, best_prec, best_kept = km, prec, kept
+            else:
+                best_keep, best_prec, best_kept = km, 1.0, rep["kept"]
+                break
+        if not has_audit:
+            break
+
+    gen_X, gen_y = np.zeros((0, X_tr.shape[1]), dtype=float), np.zeros(0, dtype=int)
+    if best_keep is not None and int(np.sum(best_keep)) > 0 and best_prec >= 0.80:
+        gk, _ = curation.dedup_and_decontaminate(gen_pack["emb"], best_keep, X_va, dup_thresh=0.95, leak_thresh=0.95)
+        if int(np.sum(gk)) > 0:
+            gen_X = np.asarray(gen_pack["emb"][gk], dtype=float)
+            gen_y = np.asarray(gen_pack["label"][gk], dtype=int)
+
+    # 2. Làm sạch Sim + Targeted DR nhiều seed để giảm phương sai
+    sim_dr_X, sim_dr_y = np.zeros((0, X_tr.shape[1]), dtype=float), np.zeros(0, dtype=int)
+    csX, csy, _ = sim_adapt.sanitize_sim_pool(sim_embs, sim_labels, max_abs=20.0)
+    if len(csX) > 0 and len(real_unlabeled_nr) > 0:
+        gs = sim_adapt.estimate_real_gap(csX, real_unlabeled_nr)
+        sim_dr_X = np.vstack([sim_adapt.apply_targeted_dr(csX, gs, seed=s, jitter_range=0.15) for s in (11, 22, 33)])
+        sim_dr_y = np.concatenate([csy, csy, csy]).astype(int)
+
+    # 3. Chuẩn bị các ứng viên kho tổng hợp (có cân bằng lớp theo phân phối real_train)
+    pos_rate = float(np.clip(np.mean(y_tr == 1), 0.15, 0.85))
+    pools: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    if len(gen_X) > 0 and len(sim_dr_X) > 0:
+        w_g = 0.5 * _class_balanced_weights(gen_y, pos_rate)
+        w_s = 0.5 * _class_balanced_weights(sim_dr_y, pos_rate)
+        pools.append((np.vstack([gen_X, sim_dr_X]), np.concatenate([gen_y, sim_dr_y]), np.concatenate([w_g, w_s])))
+    if len(sim_dr_X) > 0:
+        pools.append((sim_dr_X, sim_dr_y, _class_balanced_weights(sim_dr_y, pos_rate)))
+    if len(gen_X) > 0:
+        pools.append((gen_X, gen_y, _class_balanced_weights(gen_y, pos_rate)))
+
+    # 4. Baseline trên real_val để neo ngưỡng bảo vệ day_clear
+    dc_m, nr_m = (sl_va == 0), (sl_va == 3)
+    m_base = train_detector_head(X_tr, y_tr)
+    p_base = m_base.predict_proba(X_va)
+    base_dc_f1 = _f1(y_va[dc_m], (p_base[dc_m] >= 0.5).astype(int))
+
+    best_score = -1e9
+    best_out = {"w": m_base.w.copy(), "b": float(m_base.b), "threshold": 0.5}
+    B = float(len(y_tr))
+    th_grid = [round(0.25 + 0.025 * i, 4) for i in range(21)]  # 0.25 .. 0.75
+
+    def _eval_candidate(head: DetectorHead, alpha: float) -> None:
+        nonlocal best_score, best_out
+        cal_head = _temp_scale(head)
+        p_va = cal_head.predict_proba(X_va)
+        ece = expected_calibration_error(y_va, p_va, n_bins=10)
+        ece_pen = max(0.0, ece - 0.05) * 5.0
+
+        for th in th_grid:
+            yp = (p_va >= th).astype(int)
+            dc_f1 = _f1(y_va[dc_m], yp[dc_m])
+            nr_f1 = _f1(y_va[nr_m], yp[nr_m])
+            dc_pen = max(0.0, (base_dc_f1 - 0.015) - dc_f1) * 14.0
+            # Phạt cực nhẹ alpha lớn và ngưỡng quá xa 0.5 để phá hòa ổn định
+            score = nr_f1 - dc_pen - ece_pen - 0.005 * alpha - 0.002 * abs(th - 0.5)
+            if score > best_score:
+                best_score = score
+                best_out = {"w": cal_head.w.copy(), "b": float(cal_head.b), "threshold": float(th)}
+
+    # Thử luôn cấu hình chỉ dữ liệu thật (alpha = 0)
+    for l2 in (2.0, 3.5, 7.0):
+        _eval_candidate(train_detector_head(X_tr, y_tr, l2_reg=l2), alpha=0.0)
+
+    # Quét các kho tổng hợp, tỷ lệ trộn alpha và l2_reg
+    for sX, sy, sw_unit in pools:
+        for alpha in (0.15, 0.25, 0.35, 0.45, 0.60, 0.75):
+            X_mix = np.vstack([X_tr, sX])
+            y_mix = np.concatenate([y_tr, sy])
+            w_mix = np.concatenate([np.full(len(y_tr), 1.0 - alpha, dtype=float), sw_unit * (alpha * B)])
+            for l2 in (2.0, 3.5, 7.0):
+                _eval_candidate(train_detector_head(X_mix, y_mix, w_mix, l2_reg=l2), alpha=alpha)
+
+    return best_out
